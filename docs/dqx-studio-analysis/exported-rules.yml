@@ -1,0 +1,13 @@
+# demo.sales.orders
+- criticality: warn
+  check:
+    function: is_in_range
+    arguments:
+      column: amount
+      max_limit: 100000
+      min_limit: 0
+- criticality: error
+  check:
+    function: is_not_null
+    arguments:
+      column: order_id
