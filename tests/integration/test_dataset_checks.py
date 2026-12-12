@@ -2649,7 +2649,7 @@ def test_compare_datasets_with_diff_col_names_and_check_missing(spark: SparkSess
     assertDataFrameEqual(actual, expected, checkRowOrder=False)
 
 
-def test_dataset_compare_ref_as_table_and_skip_map_col(spark: SparkSession, set_utc_timezone, make_schema, make_random):
+def test_dataset_compare_ref_as_table_and_map_col(spark: SparkSession, set_utc_timezone, make_schema, make_random):
     schema = (
         "id1 long, id2 long, name string, dt date, ts timestamp, score float, likes bigint, active boolean, "
         "extra string, extra_map: map<string, string>"
@@ -2784,6 +2784,7 @@ def test_dataset_compare_ref_as_table_and_skip_map_col(spark: SparkSession, set_
                         "changed": {
                             "dt": {"df": "2017-01-01", "ref": "2018-01-01"},
                             "score": {"df": "26.7", "ref": "26.9"},
+                            "extra_map": {"df": "{key1 -> value1}", "ref": "{key -> value}"},
                         },
                     },
                     separators=(",", ":"),
@@ -2811,6 +2812,7 @@ def test_dataset_compare_ref_as_table_and_skip_map_col(spark: SparkSession, set_
                             "score": {"df": "36.7"},
                             "likes": {"df": "54545"},
                             "active": {"df": "true"},
+                            "extra_map": {"df": "{key2 -> value2}"},
                         },
                     },
                     separators=(",", ":"),
@@ -2827,7 +2829,14 @@ def test_dataset_compare_ref_as_table_and_skip_map_col(spark: SparkSession, set_
                 "active": False,
                 "extra": "c",
                 "extra_map": {"key3": "value3"},
-                compare_status_column: None,
+                compare_status_column: json.dumps(
+                    {
+                        "row_missing": False,
+                        "row_extra": False,
+                        "changed": {"extra_map": {"df": "{key3 -> value3}", "ref": "{key -> value}"}},
+                    },
+                    separators=(",", ":"),
+                ),
             },
         ],
         expected_schema,
@@ -2841,6 +2850,8 @@ def test_dataset_compare_ref_as_table_and_skip_map_col(spark: SparkSession, set_
     [
         ("id int, value string", "source", "id int, value map<string, string>", {"key": "reference"}),
         ("id int, value map<string, string>", {"key": "source"}, "id int, value string", "reference"),
+        ("id int, value string", "source", "id int, value struct<m: map<string, string>>", ({"key": "reference"},)),
+        ("id int, value array<map<string, string>>", [{"key": "source"}], "id int, value string", "reference"),
     ],
 )
 def test_dataset_compare_skips_map_col_from_either_schema(
@@ -2854,6 +2865,220 @@ def test_dataset_compare_skips_map_col_from_either_schema(
     expected = spark.createDataFrame([[1, value, None]], f"{schema}, {get_column_name_or_alias(condition)} string")
 
     assertDataFrameEqual(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "value_type, value, ref_value, expected_changed",
+    [
+        ("map<string, int>", {"a": 1}, {"a": 1}, None),
+        ("map<string, int>", {"a": 1}, {"a": 2}, {"df": "{a -> 1}", "ref": "{a -> 2}"}),
+        ("map<string, int>", {"a": 1}, {"b": 1}, {"df": "{a -> 1}", "ref": "{b -> 1}"}),
+        ("map<string, int>", None, None, None),
+        ("map<string, int>", {}, None, {"df": "{}"}),
+        ("map<string, int>", {"a": None}, {}, {"df": "{a -> null}", "ref": "{}"}),
+        ("map<string, map<string, int>>", {"k": {"a": 1}}, {"k": {"a": 1}}, None),
+        (
+            "map<string, map<string, int>>",
+            {"k": {"a": 1}},
+            {"k": {"a": 2}},
+            {"df": "{k -> {a -> 1}}", "ref": "{k -> {a -> 2}}"},
+        ),
+        ("struct<m: map<string, int>, n: int>", ({"a": 1}, 5), ({"a": 1}, 5), None),
+        (
+            "struct<m: map<string, int>, n: int>",
+            ({"a": 1}, 5),
+            ({"a": 2}, 5),
+            {"df": "{{a -> 1}, 5}", "ref": "{{a -> 2}, 5}"},
+        ),
+        ("struct<m: map<string, int>, n: int>", None, (None, None), {"ref": "{null, null}"}),
+        ("array<map<string, int>>", [{"a": 1}, {"b": 2}], [{"a": 1}, {"b": 2}], None),
+        (
+            "array<map<string, int>>",
+            [{"a": 1}, {"b": 2}],
+            [{"b": 2}, {"a": 1}],
+            {"df": "[{a -> 1}, {b -> 2}]", "ref": "[{b -> 2}, {a -> 1}]"},
+        ),
+        (
+            "array<map<string, int>>",
+            [{"a": 1}],
+            [{"a": 1}, {"a": 1}],
+            {"df": "[{a -> 1}]", "ref": "[{a -> 1}, {a -> 1}]"},
+        ),
+        ("array<map<string, int>>", [], None, {"df": "[]"}),
+        ("array<struct<m: map<string, int>>>", [({"a": 1},)], [({"a": 1},)], None),
+        (
+            "array<struct<m: map<string, int>>>",
+            [({"a": 1},)],
+            [({"a": 2},)],
+            {"df": "[{{a -> 1}}]", "ref": "[{{a -> 2}}]"},
+        ),
+        ("array<array<map<string, int>>>", [[{"a": 1}]], [[{"a": 1}]], None),
+        ("map<int, array<struct<m: map<string, int>>>>", {1: [({"a": 1},)]}, {1: [({"a": 1},)]}, None),
+    ],
+)
+def test_compare_datasets_compares_map_columns(
+    spark: SparkSession, value_type: str, value: Any, ref_value: Any, expected_changed: dict[str, str] | None
+):
+    schema = f"id int, value {value_type}"
+    df = spark.createDataFrame([[1, value]], schema)
+    ref_df = spark.createDataFrame([[1, ref_value]], schema)
+    condition, apply = compare_datasets(columns=["id"], ref_columns=["id"], ref_df_name="ref_df")
+
+    actual = apply(df, spark, {"ref_df": ref_df})
+    violation = actual.select(condition.alias("violation")).first()["violation"]
+
+    assert actual.columns == [*df.columns, actual.columns[-1]]
+    if expected_changed is None:
+        assert violation is None
+    else:
+        assert json.loads(violation) == {
+            "row_missing": False,
+            "row_extra": False,
+            "changed": {"value": expected_changed},
+        }
+
+
+def test_compare_datasets_ignores_map_entry_order(spark: SparkSession):
+    df = spark.sql(
+        "SELECT 1 AS id, map('a', 1, 'b', 2) AS value, named_struct('m', map('a', 1, 'b', 2)) AS nested, "
+        "array(map('a', map('x', 1, 'y', 2), 'b', map('z', 3))) AS deep"
+    )
+    ref_df = spark.sql(
+        "SELECT 1 AS id, map('b', 2, 'a', 1) AS value, named_struct('m', map('b', 2, 'a', 1)) AS nested, "
+        "array(map('b', map('z', 3), 'a', map('y', 2, 'x', 1))) AS deep"
+    )
+    condition, apply = compare_datasets(columns=["id"], ref_columns=["id"], ref_df_name="ref_df")
+
+    actual = apply(df, spark, {"ref_df": ref_df}).select(condition.alias("violation")).collect()
+
+    assert [row["violation"] for row in actual] == [None]
+
+
+def test_compare_datasets_excludes_map_columns_from_comparison(spark: SparkSession):
+    schema = "id int, value map<string, int>"
+    df = spark.createDataFrame([[1, {"a": 1}]], schema)
+    ref_df = spark.createDataFrame([[1, {"a": 2}]], schema)
+    condition, apply = compare_datasets(
+        columns=["id"], ref_columns=["id"], ref_df_name="ref_df", exclude_columns=["value"]
+    )
+
+    actual = apply(df, spark, {"ref_df": ref_df}).select(*df.columns, condition)
+    expected = spark.createDataFrame([[1, {"a": 1}, None]], f"{schema}, {get_column_name_or_alias(condition)} string")
+
+    assertDataFrameEqual(actual, expected)
+
+
+def test_compare_datasets_pairs_duplicate_keys_by_map_values(spark: SparkSession):
+    df = spark.sql("SELECT * FROM VALUES (1, map('a', 1, 'b', 2)), (1, map('c', 3)), (1, map('d', 4)) AS t(id, value)")
+    ref_df = spark.sql(
+        "SELECT * FROM VALUES (1, map('c', 3)), (1, map('e', 5)), (1, map('b', 2, 'a', 1)) AS t(id, value)"
+    )
+    condition, apply = compare_datasets(columns=["id"], ref_columns=["id"], ref_df_name="ref_df")
+
+    rows = apply(df, spark, {"ref_df": ref_df}).select("value", condition.alias("violation")).collect()
+    actual = {tuple(sorted(row["value"].items())): row["violation"] for row in rows}
+
+    assert len(rows) == 3
+    assert actual[(("a", 1), ("b", 2))] is None
+    assert actual[(("c", 3),)] is None
+    assert json.loads(actual[(("d", 4),)]) == {
+        "row_missing": False,
+        "row_extra": False,
+        "changed": {"value": {"df": "{d -> 4}", "ref": "{e -> 5}"}},
+    }
+
+
+def test_compare_datasets_filter_pairs_exact_map_values(spark: SparkSession):
+    df = spark.sql(
+        "SELECT * FROM VALUES (1, map('a', 1), false), (1, map('b', 2, 'c', 3), true), (1, map('d', 4), true) "
+        "AS t(id, value, in_scope)"
+    )
+    ref_df = spark.sql("SELECT * FROM VALUES (1, map('e', 5)), (1, map('c', 3, 'b', 2)) AS t(id, value)")
+    condition, apply = compare_datasets(
+        columns=["id"],
+        ref_columns=["id"],
+        ref_df_name="ref_df",
+        row_filter="in_scope",
+    )
+
+    rows = apply(df, spark, {"ref_df": ref_df}).select("value", condition.alias("violation")).collect()
+    actual = {tuple(sorted(row["value"].items())): row["violation"] for row in rows}
+
+    assert len(rows) == 3
+    assert actual[(("a", 1),)] is None
+    assert actual[(("b", 2), ("c", 3))] is None
+    assert json.loads(actual[(("d", 4),)]) == {
+        "row_missing": False,
+        "row_extra": False,
+        "changed": {"value": {"df": "{d -> 4}", "ref": "{e -> 5}"}},
+    }
+
+
+@pytest.mark.parametrize("raise_on_duplicate_keys", [False, True])
+def test_compare_datasets_matches_rows_on_map_columns(spark: SparkSession, raise_on_duplicate_keys: bool):
+    df = spark.sql(
+        "SELECT * FROM VALUES (map('k', 'a', 'l', 'x'), 'same'), (map('k', 'b'), 'changed'), (map('k', 'c'), 'extra'), "
+        "(CAST(NULL AS MAP<STRING, STRING>), 'null key') AS t(tags, value)"
+    )
+    ref_df = spark.sql(
+        "SELECT * FROM VALUES (map('l', 'x', 'k', 'a'), 'same'), (map('k', 'b'), 'other'), (map('k', 'd'), 'missing'), "
+        "(CAST(NULL AS MAP<STRING, STRING>), 'null key') AS t(ref_tags, value)"
+    )
+    condition, apply = compare_datasets(
+        columns=["tags"],
+        ref_columns=["ref_tags"],
+        ref_df_name="ref_df",
+        check_missing_records=True,
+        raise_on_duplicate_keys=raise_on_duplicate_keys,
+    )
+
+    result = apply(df, spark, {"ref_df": ref_df})
+    rows = result.select("tags", "value", condition.alias("violation")).collect()
+    actual = {
+        (row["tags"] or {}).get("k"): (row["value"], json.loads(row["violation"]) if row["violation"] else None)
+        for row in rows
+    }
+
+    assert result.columns == ["tags", "value", result.columns[-1]]
+    assert actual == {
+        "a": ("same", None),
+        "b": (
+            "changed",
+            {"row_missing": False, "row_extra": False, "changed": {"value": {"df": "changed", "ref": "other"}}},
+        ),
+        "c": ("extra", {"row_missing": False, "row_extra": True, "changed": {"value": {"df": "extra"}}}),
+        "d": (None, {"row_missing": True, "row_extra": False, "changed": {"value": {"ref": "missing"}}}),
+        None: ("null key", None),
+    }
+
+
+def test_compare_datasets_matches_rows_on_all_columns_with_map(spark: SparkSession):
+    schema = "id int, tags map<string, string>, details struct<attrs: map<string, int>>"
+    df = spark.createDataFrame([[1, {"k": "a"}, ({"x": 1},)], [2, {"k": "b"}, ({"x": 2},)]], schema)
+    ref_df = spark.createDataFrame([[1, {"k": "a"}, ({"x": 1},)], [2, {"k": "b"}, ({"x": 3},)]], schema)
+    condition, apply = compare_datasets(columns=df.columns, ref_columns=ref_df.columns, ref_df_name="ref_df")
+
+    rows = apply(df, spark, {"ref_df": ref_df}).select("id", condition.alias("violation")).collect()
+    actual = {row["id"]: json.loads(row["violation"]) if row["violation"] else None for row in rows}
+
+    assert actual == {1: None, 2: {"row_missing": False, "row_extra": True, "changed": {}}}
+
+
+@pytest.mark.parametrize("duplicate_side", ["source", "reference"])
+def test_compare_datasets_rejects_duplicate_map_matching_keys(spark: SparkSession, duplicate_side: str):
+    duplicate_df = spark.sql("SELECT * FROM VALUES (map('a', 1, 'b', 2)), (map('b', 2, 'a', 1)) AS t(tags)")
+    unique_df = spark.sql("SELECT * FROM VALUES (map('a', 1, 'b', 2)) AS t(tags)")
+    df = duplicate_df if duplicate_side == "source" else unique_df
+    ref_df = duplicate_df if duplicate_side == "reference" else unique_df
+    _, apply = compare_datasets(
+        columns=["tags"], ref_columns=["tags"], ref_df_name="ref_df", raise_on_duplicate_keys=True
+    )
+
+    with pytest.raises(
+        InvalidParameterError,
+        match=rf"The {duplicate_side} dataset contains duplicate matching keys for columns: tags\.",
+    ):
+        apply(df, spark, {"ref_df": ref_df})
 
 
 @pytest.mark.parametrize("duplicate_side", ["source", "reference"])

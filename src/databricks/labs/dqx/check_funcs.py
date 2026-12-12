@@ -3635,7 +3635,13 @@ def compare_datasets(
 
     Only columns that are common across both datasets will be compared. Mismatched columns are ignored.
     Detailed information about the differences is provided in the condition column.
-    The comparison does not support Map types (any column comparison on map type is skipped automatically).
+
+    Map type columns are supported, including maps nested in structs, arrays or other maps, both as
+    compared columns and as matching columns. Spark defines neither equality nor ordering for maps,
+    so each map is compared as an array of its key and value entries sorted by key. Two maps are
+    therefore equal when they hold the same entries, regardless of the order in which the entries
+    were inserted. As with structs and arrays, the two sides must have compatible key and value
+    types. A column that holds a map in only one of the two datasets is not compared.
 
     By default, duplicate matching-key groups are paired lazily using a per-group row number.
     Rows are ordered by their compared values, with nulls first — numeric columns by their native
@@ -3762,25 +3768,7 @@ def compare_datasets(
                 "Compare bounded snapshots, or run the comparison inside foreachBatch on each micro-batch."
             )
 
-        # map type columns must be skipped as they cannot be compared with eqNullSafe
-        map_type_columns = {
-            field.name
-            for schema in (df.schema, ref_df.schema)
-            for field in schema.fields
-            if isinstance(field.dataType, types.MapType)
-        }
-
-        # columns to compare: present in both df and ref_df, not in PK, not excluded, not map type
-        compare_columns = [
-            col
-            for col in df.columns
-            if (
-                col in ref_df.columns
-                and col not in pk_column_names
-                and col not in exclude_column_names
-                and col not in map_type_columns
-            )
-        ]
+        compare_columns = _get_compare_columns(df, ref_df, pk_column_names, exclude_column_names)
 
         # determine skipped columns: present in df, not compared, and not PK
         skipped_columns = [col for col in df.columns if col not in compare_columns and col not in pk_column_names]
@@ -3791,6 +3779,14 @@ def compare_datasets(
         # below. An out-of-scope row can pair with a reference only when its key has no
         # in-scope source rows, preserving the existing behavior for wholly excluded key groups.
         df = df.withColumn(filter_col, safe_filter_expr(row_filter))
+
+        # Rows are matched, paired and compared on these columns. They are the original columns,
+        # except that a column holding a map is replaced by a helper column with its orderable form.
+        df, pk_match_columns = _add_orderable_columns(df, pk_column_names, unique_id)
+        ref_df, ref_pk_match_columns = _add_orderable_columns(ref_df, ref_pk_column_names, unique_id)
+        df, compare_match_columns = _add_orderable_columns(df, compare_columns, unique_id)
+        ref_df, _ = _add_orderable_columns(ref_df, compare_columns, unique_id)
+
         pairing_scope_col = f"__match_scope_{unique_id}"
         df, ref_df = (
             df.withColumn(pairing_scope_col, F.coalesce(F.col(filter_col), F.lit(False))),
@@ -3808,9 +3804,9 @@ def compare_datasets(
             df, ref_df, pairing_phase_col, in_scope_key_col = _add_lazy_pairing_columns(
                 df,
                 ref_df,
-                pk_column_names,
-                ref_pk_column_names,
-                compare_columns,
+                pk_match_columns,
+                ref_pk_match_columns,
+                compare_match_columns,
                 pairing_scope_col,
                 row_number_col,
                 unique_id,
@@ -3818,20 +3814,17 @@ def compare_datasets(
                 row_filter_active=bool(row_filter),
             )
         else:
-            match_count_col = f"__match_count_{unique_id}"
-            for dataset_name, dataset, matching_columns in (
-                ("source", df, pk_column_names),
-                ("reference", ref_df, ref_pk_column_names),
-            ):
-                matchable_rows = dataset.where(F.col(pairing_scope_col)) if dataset_name == "source" else dataset
-                if not null_safe_row_matching:
-                    matchable_rows = matchable_rows.dropna(subset=matching_columns)
-                duplicate_keys = matchable_rows.groupBy(*matching_columns).agg(F.count("*").alias(match_count_col))
-                if not duplicate_keys.where(F.col(match_count_col) > 1).isEmpty():
-                    raise InvalidParameterError(
-                        f"The {dataset_name} dataset contains duplicate matching keys for columns: "
-                        f"{', '.join(matching_columns)}."
-                    )
+            _validate_unique_matching_keys(
+                "source",
+                df.where(F.col(pairing_scope_col)),
+                pk_match_columns,
+                pk_column_names,
+                null_safe_row_matching,
+                unique_id,
+            )
+            _validate_unique_matching_keys(
+                "reference", ref_df, ref_pk_match_columns, ref_pk_column_names, null_safe_row_matching, unique_id
+            )
             # In-scope source keys and all reference keys are unique here (the checks above raised
             # otherwise), so a constant sequence number of 1 pairs them one-to-one without a window
             # shuffle. Out-of-scope source rows are intentionally excluded from the uniqueness check
@@ -3842,8 +3835,8 @@ def compare_datasets(
             ref_df = ref_df.withColumn(row_number_col, F.lit(1))
 
         # The source and reference key lists stay symmetric so the join keys line up.
-        join_columns = [*pk_column_names, row_number_col]
-        ref_join_columns = [*ref_pk_column_names, row_number_col]
+        join_columns = [*pk_match_columns, row_number_col]
+        ref_join_columns = [*ref_pk_match_columns, row_number_col]
 
         df = df.alias("df")
         ref_df = ref_df.alias("ref_df")
@@ -3851,9 +3844,9 @@ def compare_datasets(
         results = _match_paired_rows(
             df,
             ref_df,
-            pk_column_names,
-            ref_pk_column_names,
-            compare_columns,
+            pk_match_columns,
+            ref_pk_match_columns,
+            compare_match_columns,
             pairing_scope_col,
             in_scope_key_col,
             row_number_col,
@@ -3863,7 +3856,13 @@ def compare_datasets(
         )
         results = _add_row_diffs(results, join_columns, ref_join_columns, row_missing_col, row_extra_col)
         results = _add_column_diffs(
-            results, compare_columns, columns_changed_col, null_safe_column_value_matching, abs_tolerance, rel_tolerance
+            results,
+            compare_columns,
+            compare_match_columns,
+            columns_changed_col,
+            null_safe_column_value_matching,
+            abs_tolerance,
+            rel_tolerance,
         )
         results = _add_compare_condition(
             results, condition_col, row_missing_col, row_extra_col, columns_changed_col, filter_col
@@ -4730,6 +4729,169 @@ def _generate_field_presence_checks(
     return validations
 
 
+def _contains_map_type(data_type: types.DataType) -> bool:
+    """Check whether a data type is a map, or nests a map at any depth."""
+    if isinstance(data_type, types.MapType):
+        return True
+    if isinstance(data_type, types.ArrayType):
+        return _contains_map_type(data_type.elementType)
+    if isinstance(data_type, types.StructType):
+        return any(_contains_map_type(field.dataType) for field in data_type.fields)
+    return False
+
+
+def _get_map_columns(df: DataFrame) -> set[str]:
+    """Get the names of the columns that are a map, or nest a map at any depth."""
+    return {field.name for field in df.schema.fields if _contains_map_type(field.dataType)}
+
+
+def _get_compare_columns(
+    df: DataFrame, ref_df: DataFrame, pk_column_names: list[str], exclude_column_names: list[str]
+) -> list[str]:
+    """Get the columns whose values are compared between the source and the reference DataFrame.
+
+    These are the columns present in both DataFrames that are neither matching columns nor excluded.
+    A column holding a map in only one of the DataFrames is left out as well: maps are compared
+    through an orderable form (see _to_orderable_column) that only another map can match.
+
+    Args:
+        df: The source DataFrame.
+        ref_df: The reference DataFrame.
+        pk_column_names: Source matching-key columns.
+        exclude_column_names: Columns excluded from the value comparison.
+
+    Returns:
+        The names of the columns to compare, in the order of the source DataFrame.
+    """
+    map_columns = _get_map_columns(df)
+    ref_map_columns = _get_map_columns(ref_df)
+    return [
+        col
+        for col in df.columns
+        if (
+            col in ref_df.columns
+            and col not in pk_column_names
+            and col not in exclude_column_names
+            and (col in map_columns) == (col in ref_map_columns)
+        )
+    ]
+
+
+def _validate_unique_matching_keys(
+    dataset_name: str,
+    df: DataFrame,
+    match_columns: list[str],
+    column_names: list[str],
+    null_safe_row_matching: bool | None,
+    unique_id: str,
+) -> None:
+    """Raise if the matching keys do not uniquely identify the rows of a DataFrame.
+
+    Runs an eager Spark job. Rows with a null in a matching column cannot match when
+    *null_safe_row_matching* is false, so they are left out of the validation.
+
+    Args:
+        dataset_name: Name of the dataset to report in the error, e.g. "source" or "reference".
+        df: The rows to validate.
+        match_columns: Names of the columns the rows are matched on.
+        column_names: Names of the matching columns as provided by the user, reported in the error.
+            They differ from *match_columns* for columns holding a map (see _add_orderable_columns).
+        null_safe_row_matching: Whether matching keys treat nulls as equal.
+        unique_id: Run-unique suffix for helper column names.
+
+    Raises:
+        InvalidParameterError: If two or more rows share the same matching key.
+    """
+    match_count_col = f"__match_count_{unique_id}"
+    if not null_safe_row_matching:
+        df = df.dropna(subset=match_columns)
+    duplicate_keys = df.groupBy(*match_columns).agg(F.count("*").alias(match_count_col))
+    if not duplicate_keys.where(F.col(match_count_col) > 1).isEmpty():
+        raise InvalidParameterError(
+            f"The {dataset_name} dataset contains duplicate matching keys for columns: {', '.join(column_names)}."
+        )
+
+
+def _to_orderable_column(column: Column, data_type: types.DataType) -> Column:
+    """Rewrite every map in a column as an array of its entries, sorted by key.
+
+    Spark defines neither equality nor ordering for maps, so a column that holds one cannot be
+    compared, sorted, grouped or joined on. An array of key and value structs can, and sorting it by
+    key makes two maps with the same entries equal whatever the order the entries were inserted in.
+
+    The rewrite follows the data type down, so that a map is replaced wherever it appears: as the
+    value of another map, as a struct field or as an array element. Everything else is kept, including
+    nulls: a null map, struct or array stays null rather than becoming an empty one.
+
+    Args:
+        column: The column to rewrite.
+        data_type: The data type of *column*.
+
+    Returns:
+        A column of an orderable type, or *column* itself when *data_type* holds no map.
+    """
+    if not _contains_map_type(data_type):
+        return column
+
+    if isinstance(data_type, types.MapType):
+        value_type = data_type.valueType
+        entries = F.transform(
+            F.map_entries(column),
+            lambda entry: F.struct(
+                entry.getField("key").alias("key"),
+                _to_orderable_column(entry.getField("value"), value_type).alias("value"),
+            ),
+        )
+        # keys are unique within a map, so the order of the entries is decided by the key alone
+        return F.array_sort(entries)
+
+    if isinstance(data_type, types.ArrayType):
+        element_type = data_type.elementType
+        return F.transform(column, lambda element: _to_orderable_column(element, element_type))
+
+    if isinstance(data_type, types.StructType):
+        fields = [
+            _to_orderable_column(column.getField(field.name), field.dataType).alias(field.name)
+            for field in data_type.fields
+        ]
+        # a struct built from the fields of a null struct is not null, so null is restored explicitly
+        return F.when(column.isNotNull(), F.struct(*fields))
+
+    return column
+
+
+def _add_orderable_columns(df: DataFrame, column_names: list[str], unique_id: str) -> tuple[DataFrame, list[str]]:
+    """Add a helper column with the orderable form of every listed column that holds a map.
+
+    A helper column is named after the column it stands for and *unique_id*, so a column gets the
+    same helper name in every DataFrame, and Spark errors on a helper column still name the original.
+
+    Args:
+        df: The DataFrame to add the helper columns to.
+        column_names: Names of the columns to match, pair or compare rows on.
+        unique_id: Run-unique suffix for the helper column names.
+
+    Returns:
+        The DataFrame with the helper columns added, and *column_names* with the name of every column
+        that holds a map replaced by the name of its helper column.
+    """
+    data_types = {field.name: field.dataType for field in df.schema.fields}
+    orderable_columns: dict[str, Column] = {}
+    match_columns: list[str] = []
+    for column_name in column_names:
+        data_type = data_types.get(column_name)
+        if data_type is None or not _contains_map_type(data_type):
+            match_columns.append(column_name)
+            continue
+        orderable_column_name = f"__orderable_{column_name}_{unique_id}"
+        orderable_columns[orderable_column_name] = _to_orderable_column(F.col(column_name), data_type)
+        match_columns.append(orderable_column_name)
+
+    if orderable_columns:
+        df = df.withColumns(orderable_columns)
+    return df, match_columns
+
+
 def _pairing_value_order(df: DataFrame, ref_df: DataFrame, compare_columns: list[str]) -> list[Column]:
     """Build the ascending sort key over compared values used to rank rows for per-key pairing.
 
@@ -5215,6 +5377,7 @@ def _match_values_with_tolerance(df_col: Column, ref_col: Column, abs_tolerance:
 def _add_column_diffs(
     df: DataFrame,
     compare_columns: list[str],
+    compare_match_columns: list[str],
     columns_changed_col: str,
     null_safe_column_value_matching: bool | None = True,
     abs_tolerance: float = 0.0,
@@ -5230,6 +5393,10 @@ def _add_column_diffs(
     Args:
         df: The input DataFrame containing columns to compare.
         compare_columns: List of column names to compare between *df* and *ref_df*.
+        compare_match_columns: Names of the columns holding the values to test for equality, aligned by
+            position with *compare_columns*. A name differs from the one in *compare_columns* only for a
+            column holding a map, which is tested through its orderable form; the reported difference
+            always shows the values of the column in *compare_columns*.
         columns_changed_col: Name of the column to store the map of changed columns and their differences.
         null_safe_column_value_matching: If True, treats nulls as equal when matching column values.
             If enabled (NULL, NULL) column values are equal and matching.
@@ -5243,7 +5410,7 @@ def _add_column_diffs(
     """
     columns_changed = []
     if compare_columns:
-        for col_name in compare_columns:
+        for col_name, match_col_name in zip(compare_columns, compare_match_columns):
             is_numeric = isinstance(df.schema[col_name].dataType, types.NumericType)
 
             if (abs_tolerance > 0.0 or rel_tolerance > 0.0) and is_numeric:
@@ -5253,9 +5420,9 @@ def _add_column_diffs(
                 )
             else:
                 condition = (
-                    ~F.col(f"df.{col_name}").eqNullSafe(F.col(f"ref_df.{col_name}"))
+                    ~F.col(f"df.{match_col_name}").eqNullSafe(F.col(f"ref_df.{match_col_name}"))
                     if null_safe_column_value_matching
-                    else F.col(f"df.{col_name}") != F.col(f"ref_df.{col_name}")
+                    else F.col(f"df.{match_col_name}") != F.col(f"ref_df.{match_col_name}")
                 )
 
             columns_changed.append(
